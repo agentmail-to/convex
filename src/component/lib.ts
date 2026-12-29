@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import {
+  type MutationCtx,
   action,
   internalAction,
   internalMutation,
@@ -15,6 +16,7 @@ import {
   vSendKind,
   vSendPayload,
   type AgentMailEvent,
+  type OutboundStatus,
 } from "./shared.js";
 import type { FunctionHandle, FunctionReference } from "convex/server";
 import { agentmailFetch, AgentMailApiError, parseTimestamp } from "./utils.js";
@@ -290,25 +292,41 @@ export const performSend = internalAction({
 
 export const onSendComplete = sendPool.defineOnComplete({
   context: v.object({ outboundId: v.id("outboundMessages") }),
-  handler: async (ctx, args) => {
+  handler: async (ctx: MutationCtx, args) => {
     const { outboundId } = args.context;
     const row = await ctx.db.get(outboundId);
-    if (!row) return;
+    // Never overwrite a cancellation or a previously completed send.
+    if (!row || row.status !== "pending") return;
 
     if (args.result.kind === "success") {
       const value = args.result.returnValue as
         | { agentmailMessageId: string; threadId: string }
         | null;
       if (value === null) return; // permanent error path already wrote failure
-      // If cancelSend marked the row failed while the HTTP POST was in
-      // flight, don't clobber that with "sent". Same guard the canceled
-      // branch below uses.
-      if (row.status === "failed") return;
+
+      // An event can commit before the workpool links this message ID.
+      // Reconcile in the same transaction as the link. Later events will
+      // see the link, and we never dispatch callbacks a second time.
+      let status: OutboundStatus = "sent";
+      const events = ctx.db
+        .query("events")
+        .withIndex("by_message", (q) =>
+          q.eq("messageId", value.agentmailMessageId),
+        );
+      for await (const event of events) {
+        if (event.inboxId !== row.inboxId) continue;
+        const next = mapEventToOutboundStatus(event.eventType);
+        if (next && isTerminalStatus(next)) {
+          status = next;
+          break;
+        }
+      }
+
       // Set finalizedAt so the cleanup sweep can reclaim sent rows that
       // never receive a delivery webhook (e.g. customers who don't subscribe
       // to message.delivered events).
       await ctx.db.patch(outboundId, {
-        status: "sent",
+        status,
         agentmailMessageId: value.agentmailMessageId,
         threadId: value.threadId,
         finalizedAt: Date.now(),
@@ -320,9 +338,6 @@ export const onSendComplete = sendPool.defineOnComplete({
         finalizedAt: Date.now(),
       });
     } else if (args.result.kind === "canceled") {
-      // Don't clobber a user-set "Cancelled by user" message if cancelSend
-      // already moved the row to failed.
-      if (row.status === "failed") return;
       await ctx.db.patch(outboundId, {
         status: "failed",
         errorMessage: "Workpool cancelled the send",
@@ -477,8 +492,13 @@ export const handleEvent = mutation({
       });
     }
 
-    if (indexFields.messageId) {
-      await applyEventToOutbound(ctx, indexFields.messageId, event);
+    if (indexFields.messageId && indexFields.inboxId) {
+      await applyEventToOutbound(
+        ctx,
+        indexFields.messageId,
+        indexFields.inboxId,
+        event,
+      );
     }
 
     // User callbacks via the callbackPool so a user-handler failure cannot block webhook ingest.
@@ -526,8 +546,9 @@ type InboundMessagePayload = {
 };
 
 async function applyEventToOutbound(
-  ctx: { db: import("./_generated/server.js").MutationCtx["db"] },
+  ctx: MutationCtx,
   messageId: string,
+  inboxId: string,
   event: AgentMailEvent,
 ) {
   const outbound = await ctx.db
@@ -535,6 +556,7 @@ async function applyEventToOutbound(
     .withIndex("by_agentmailMessageId", (q) =>
       q.eq("agentmailMessageId", messageId),
     )
+    .filter((q) => q.eq(q.field("inboxId"), inboxId))
     .unique();
   if (!outbound) return;
 

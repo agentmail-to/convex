@@ -261,6 +261,107 @@ describe("handleEvent (webhook ingestion)", () => {
     expect(messages).toHaveLength(1);
   });
 
+  async function pendingSend() {
+    const t = setupTest();
+    const message = {
+      inbox_id: "inb_1",
+      message_id: "msg_1",
+      thread_id: "thr_1",
+    };
+    fetchSpy.mockResolvedValue(jsonResponse(message));
+    const outboundId = await t.mutation(api.lib.enqueueSend, {
+      config,
+      inboxId: message.inbox_id,
+      kind: "send",
+      payload: { to: "x@x.com" },
+    });
+    const ingest = (id: string, type: string, key: string, payload = message) =>
+      t.mutation(api.lib.handleEvent, {
+        config,
+        event: {
+          type: "event",
+          event_type: type,
+          event_id: id,
+          [key]: payload,
+        },
+      });
+    return {
+      t,
+      message,
+      outboundId,
+      ingest,
+      finish: () => t.finishAllScheduledFunctions(vi.runAllTimers),
+      status: () => t.query(api.lib.getOutboundStatus, { outboundId }),
+    };
+  }
+
+  it.each([
+    ["delivery", "delivered"],
+    ["bounce", "bounced"],
+    ["complaint", "complained"],
+    ["reject", "rejected"],
+  ] as const)(
+    "reconciles an early %s even after a duplicate",
+    async (key, expected) => {
+      const { t, message, outboundId, ingest, finish, status } =
+        await pendingSend();
+      const deliver = () => ingest("early", `message.${expected}`, key);
+      // The webhook commits while the outbound row still has no message ID.
+      await deliver();
+      await finish();
+      expect(await status()).toMatchObject({
+        status: expected,
+        agentmailMessageId: message.message_id,
+        threadId: message.thread_id,
+      });
+      await deliver();
+      expect((await status())?.status).toBe(expected);
+      const snapshot = await t.run(async (ctx) => ({
+        outbound: await ctx.db.get(outboundId),
+        events: await ctx.db.query("events").collect(),
+      }));
+      expect(snapshot.outbound?.finalizedAt).toBeTypeOf("number");
+      expect(snapshot.events).toHaveLength(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps the first matching terminal event across completion", async () => {
+    const { message, ingest, finish, status } = await pendingSend();
+    await ingest("sent", "message.sent", "send");
+    await ingest("other", "message.delivered", "delivery", {
+      ...message,
+      inbox_id: "other",
+    });
+    await ingest("first", "message.bounced", "bounce");
+    await ingest("second", "message.delivered", "delivery");
+    await finish();
+    await ingest("late", "message.rejected", "reject");
+    expect((await status())?.status).toBe("bounced");
+  });
+
+  it("ignores a late delivery for the same message ID in another inbox", async () => {
+    const { message, ingest, finish, status } = await pendingSend();
+    await finish();
+    await ingest("other", "message.delivered", "delivery", {
+      ...message,
+      inbox_id: "other",
+    });
+    expect((await status())?.status).toBe("sent");
+  });
+
+  it("does not undo delivery when a completion is repeated", async () => {
+    const { t, outboundId, ingest, finish, status } = await pendingSend();
+    await finish();
+    await ingest("delivery", "message.delivered", "delivery");
+    await t.mutation(internal.lib.onSendComplete, {
+      workId: "duplicate" as import("@convex-dev/workpool").WorkId,
+      context: { outboundId },
+      result: { kind: "failed", error: "late failure" },
+    });
+    expect((await status())?.status).toBe("delivered");
+  });
+
   it("updates an outbound row to 'delivered' on message.delivered", async () => {
     const t = setupTest();
     fetchSpy.mockResolvedValue(
